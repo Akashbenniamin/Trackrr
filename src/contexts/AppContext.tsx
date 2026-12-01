@@ -266,12 +266,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const canEdit = isOnline && (currentRole === 'owner' || currentRole === 'manager');
 
+  const isFetchingRef = useRef(false);
+  const queuedRefetchRef = useRef<string | undefined | null>(null);
+  const lastFetchTimeRef = useRef(0);
+
   // Fetch all data strictly from Supabase Cloud (zero localStorage data caching)
   const fetchAll = useCallback(async (wsId?: string) => {
     if (!isCloudActive || !isOnline || !user) {
       return;
     }
 
+    if (isFetchingRef.current) {
+      queuedRefetchRef.current = wsId ?? '__current__';
+      return;
+    }
+
+    isFetchingRef.current = true;
     try {
       // One-time safety migration of any legacy BatchFlow items captured right before localStorage was cleaned
       const legacy = consumeLegacyLocalSnapshot();
@@ -493,6 +503,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     } catch (err) {
       console.error('Failed to sync with Supabase:', err);
+    } finally {
+      isFetchingRef.current = false;
+      lastFetchTimeRef.current = Date.now();
+      const queued = queuedRefetchRef.current;
+      if (queued !== null) {
+        queuedRefetchRef.current = null;
+        void fetchAll(queued === '__current__' ? undefined : queued);
+      }
     }
   }, [isCloudActive, isOnline, user]);
 
@@ -530,6 +548,60 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     })();
   }, [user?.id, fetchAll]);
+
+  // Automatic live sync for collaborator updates:
+  // 1) Supabase Realtime postgres_changes (instant when enabled on tables)
+  // 2) Window focus & tab visibilitychange (immediate sync on return, throttled)
+  // 3) Background polling every 15s while tab is visible (guaranteed fallback)
+  const activeWsId = activeWorkspace?.id ?? null;
+  const activeWsType = activeWorkspace?.type ?? null;
+  useEffect(() => {
+    if (!isCloudActive || !isOnline || !user || !activeWsId) return;
+
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleSync = () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        void fetchAll(activeWsId);
+      }, 350);
+    };
+
+    const syncIfStale = (minIntervalMs = 3000) => {
+      if (document.visibilityState !== 'visible') return;
+      if (Date.now() - lastFetchTimeRef.current < minIntervalMs) return;
+      void fetchAll(activeWsId);
+    };
+
+    const tables = activeWsType === 'batchflow'
+      ? ['batchflow_clients', 'batchflow_batches', 'batchflow_videos', 'workspace_members', 'workspace_invites']
+      : ['tasks', 'clients', 'payments', 'salary_rates', 'discounts', 'workspace_members', 'workspace_invites'];
+
+    let channel = supabase.channel(`workspace-live-${activeWsId}`);
+    for (const table of tables) {
+      channel = channel.on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table },
+        scheduleSync,
+      );
+    }
+    channel.subscribe();
+
+    const handleVisibilityOrFocus = () => syncIfStale(3000);
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+
+    const pollInterval = setInterval(() => {
+      syncIfStale(14000);
+    }, 15000);
+
+    return () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      clearInterval(pollInterval);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      void supabase.removeChannel(channel);
+    };
+  }, [isCloudActive, isOnline, user?.id, activeWsId, activeWsType, fetchAll]);
 
   // Workspace Switch
   const switchWorkspace = useCallback(async (id: string) => {
