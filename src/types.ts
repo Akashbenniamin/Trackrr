@@ -221,10 +221,12 @@ export function calcTaskRevenue(task: Task, client?: Client | null): number {
 
 /**
  * Per-task revenue for monthly clients:
- * Divides the total monthly salary by the number of days in that month (daily salary),
- * and distributes that day's salary across all videos completed on that day.
- * e.g., Monthly rate 30,000 in a 30-day month = 1,000/day.
- * 4 videos on day 1 -> 250/video; 2 videos on day 2 -> 500/video.
+ * Divides the total monthly salary across the effective working days in that month:
+ *   effectiveDays = daysInMonth - missedPastDays
+ * where missedPastDays are days strictly before today (or all days without tasks in past months)
+ * that have 0 tasks for this client. That way, any missed day's retainer balance is
+ * automatically redistributed across the remaining/active days, and adding a task to a
+ * previously missed day later immediately re-includes that day.
  */
 export function calcTaskRevenueFull(
   task: Task,
@@ -242,14 +244,43 @@ export function calcTaskRevenueFull(
   const salary = getSalaryForMonth(rates, client.id, new Date(yr, mo - 1, 1), client);
   if (salary <= 0) return 0;
 
-  // Number of days in that month (e.g. 30 for Sep, 31 for Oct)
+  // Number of days in that month (e.g. 30 for Nov, 31 for Dec)
   const daysInMonth = new Date(yr, mo, 0).getDate();
   if (daysInMonth <= 0) return 0;
-  const dailySalary = salary / daysInMonth;
+
+  // Collect all tasks for this client in the same month
+  const clientMonthTasks = allTasks.filter(t =>
+    t.client_id === client.id &&
+    (t.completed_date ?? t.received_date)?.slice(0, 7) === monthStr
+  );
+
+  const activeDayNumbers = new Set(
+    clientMonthTasks
+      .map(t => Number((t.completed_date ?? t.received_date)!.slice(8, 10)))
+      .filter(n => !isNaN(n) && n >= 1 && n <= daysInMonth)
+  );
+
+  const now = new Date();
+  const currentMonthStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+
+  let effectiveDays = daysInMonth;
+  if (monthStr < currentMonthStr) {
+    // Completed past month: distribute full monthly salary across active days
+    effectiveDays = Math.max(1, activeDayNumbers.size);
+  } else if (monthStr === currentMonthStr) {
+    // Active ongoing month: exclude past days (1 .. yesterday) that have 0 entries
+    const yesterday = Math.min(daysInMonth, now.getDate() - 1);
+    let missedPastDays = 0;
+    for (let d = 1; d <= yesterday; d++) {
+      if (!activeDayNumbers.has(d)) missedPastDays++;
+    }
+    effectiveDays = Math.max(1, daysInMonth - missedPastDays);
+  }
+
+  const dailySalary = salary / effectiveDays;
 
   // Find all tasks for this client on the same day (YYYY-MM-DD)
-  const tasksOnDay = allTasks.filter(t =>
-    t.client_id === client.id &&
+  const tasksOnDay = clientMonthTasks.filter(t =>
     (t.completed_date ?? t.received_date)?.slice(0, 10) === dayStr
   );
 
